@@ -1,1 +1,1215 @@
+name: Build APK
 
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate project files
+        run: |
+          cat > settings.gradle.kts << 'KBEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MissCallAlert"
+          include(":app")
+          KBEOF
+          cat > build.gradle.kts << 'KBEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          KBEOF
+          cat > gradle.properties << 'KBEOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          KBEOF
+          mkdir -p app
+          cat > app/build.gradle.kts << 'KBEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.mohsenm.misscall"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.mohsenm.misscall"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+          }
+          KBEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'KBEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <!-- عمداً پرمیشن INTERNET نداریم: هیچ داده‌ای از گوشی خارج نمی‌شود -->
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-permission android:name="android.permission.READ_CALL_LOG" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:allowBackup="false"
+                  android:supportsRtl="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:label="@string/app_name"
+                      android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".CallbackActivity"
+                      android:label="@string/app_name"
+                      android:theme="@android:style/Theme.Material.NoActionBar"
+                      android:exported="false"
+                      android:launchMode="singleTask"
+                      android:taskAffinity=""
+                      android:excludeFromRecents="true"
+                      android:showWhenLocked="true"
+                      android:turnScreenOn="true" />
+
+                  <receiver
+                      android:name=".PhoneStateReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.PHONE_STATE" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver android:name=".ReminderReceiver" android:exported="false" />
+                  <receiver android:name=".ActionReceiver" android:exported="false" />
+              </application>
+          </manifest>
+          KBEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml << 'KBEOF'
+          <resources>
+              <string name="app_name">یادآور تماس</string>
+          </resources>
+          KBEOF
+          mkdir -p app/src/main/java/com/mohsenm/misscall
+          cat > app/src/main/java/com/mohsenm/misscall/Store.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class Watched(val name: String, val number: String)
+          class Pending(val name: String, val number: String, val ts: Long, val count: Int)
+
+          object Store {
+              private const val FILE = "misscall"
+
+              fun prefs(c: Context): SharedPreferences =
+                  c.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+              /** ارقام فارسی/عربی را انگلیسی می‌کند و ۱۰ رقم آخر را برمی‌گرداند (برای مقایسه‌ی +98912... با 0912...) */
+              fun key(number: String): String {
+                  val sb = StringBuilder()
+                  for (ch in number) {
+                      when (ch) {
+                          in '0'..'9' -> sb.append(ch)
+                          in '\u06F0'..'\u06F9' -> sb.append('0' + (ch - '\u06F0'))
+                          in '\u0660'..'\u0669' -> sb.append('0' + (ch - '\u0660'))
+                          else -> {}
+                      }
+                  }
+                  val d = sb.toString()
+                  return if (d.length > 10) d.substring(d.length - 10) else d
+              }
+
+              fun same(a: String, b: String): Boolean {
+                  val ka = key(a)
+                  return ka.isNotEmpty() && ka == key(b)
+              }
+
+              fun fa(s: String): String =
+                  s.map { ch -> if (ch in '0'..'9') '\u06F0' + (ch - '0') else ch }.joinToString("")
+
+              fun fa(n: Int): String = fa(n.toString())
+
+              // ---------- شماره‌های تحت نظر ----------
+              @Synchronized
+              fun watched(c: Context): MutableList<Watched> {
+                  val out = ArrayList<Watched>()
+                  try {
+                      val arr = JSONArray(prefs(c).getString("watched", "[]") ?: "[]")
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          out.add(Watched(o.optString("name"), o.optString("number")))
+                      }
+                  } catch (e: Exception) { }
+                  return out
+              }
+
+              private fun saveWatched(c: Context, list: List<Watched>) {
+                  val arr = JSONArray()
+                  for (w in list) arr.put(JSONObject().put("name", w.name).put("number", w.number))
+                  prefs(c).edit().putString("watched", arr.toString()).apply()
+              }
+
+              @Synchronized
+              fun addWatched(c: Context, name: String, number: String) {
+                  val l = watched(c)
+                  l.removeAll { same(it.number, number) }
+                  l.add(Watched(name, number))
+                  saveWatched(c, l)
+              }
+
+              @Synchronized
+              fun removeWatched(c: Context, number: String) {
+                  val l = watched(c)
+                  l.removeAll { same(it.number, number) }
+                  saveWatched(c, l)
+              }
+
+              fun findWatched(c: Context, number: String): Watched? =
+                  watched(c).firstOrNull { same(it.number, number) }
+
+              // ---------- تماس‌های منتظر پیگیری ----------
+              @Synchronized
+              fun pending(c: Context): MutableList<Pending> {
+                  val out = ArrayList<Pending>()
+                  try {
+                      val arr = JSONArray(prefs(c).getString("pending", "[]") ?: "[]")
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          out.add(Pending(o.optString("name"), o.optString("number"), o.optLong("ts"), o.optInt("count", 1)))
+                      }
+                  } catch (e: Exception) { }
+                  return out
+              }
+
+              private fun savePending(c: Context, list: List<Pending>) {
+                  val arr = JSONArray()
+                  for (p in list) {
+                      arr.put(JSONObject().put("name", p.name).put("number", p.number).put("ts", p.ts).put("count", p.count))
+                  }
+                  prefs(c).edit().putString("pending", arr.toString()).apply()
+              }
+
+              @Synchronized
+              fun addPending(c: Context, name: String, number: String, ts: Long) {
+                  val l = pending(c)
+                  val idx = l.indexOfFirst { same(it.number, number) }
+                  if (idx >= 0) {
+                      val o = l[idx]
+                      l[idx] = Pending(o.name, o.number, ts, o.count + 1)
+                  } else {
+                      l.add(Pending(name, number, ts, 1))
+                  }
+                  savePending(c, l)
+              }
+
+              /** true اگر چیزی حذف شد */
+              @Synchronized
+              fun removePending(c: Context, number: String): Boolean {
+                  val l = pending(c)
+                  val removed = l.removeAll { same(it.number, number) }
+                  if (removed) savePending(c, l)
+                  return removed
+              }
+
+              // ---------- تنظیمات ----------
+              /** null یعنی بی‌صدا */
+              fun soundUri(c: Context): Uri? {
+                  val s = prefs(c).getString("sound", "") ?: ""
+                  return when (s) {
+                      "" -> RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                      "none" -> null
+                      else -> Uri.parse(s)
+                  }
+              }
+
+              fun setSound(c: Context, uri: Uri?) {
+                  prefs(c).edit().putString("sound", uri?.toString() ?: "none").apply()
+              }
+
+              fun vibrate(c: Context): Boolean = prefs(c).getBoolean("vib", true)
+              fun setVibrate(c: Context, v: Boolean) { prefs(c).edit().putBoolean("vib", v).apply() }
+
+              fun maxVolume(c: Context): Boolean = prefs(c).getBoolean("maxvol", true)
+              fun setMaxVolume(c: Context, v: Boolean) { prefs(c).edit().putBoolean("maxvol", v).apply() }
+
+              fun reminderMin(c: Context): Int = prefs(c).getInt("remind", 5)
+              fun setReminder(c: Context, m: Int) { prefs(c).edit().putInt("remind", m).apply() }
+
+              fun lastSeen(c: Context): Long = prefs(c).getLong("last_seen", -1L)
+          }
+          KBEOF
+          cat > app/src/main/java/com/mohsenm/misscall/MissedChecker.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.provider.CallLog
+
+          object MissedChecker {
+              private val lock = Any()
+
+              /**
+               * دفتر تماس را از آخرین بررسی تا حالا می‌خواند.
+               * - تماس از دست رفته از شماره‌ی مهم  → به لیست پیگیری اضافه + هشدار
+               * - تماس برقرارشده (ورودی پاسخ‌داده‌شده / خروجی موفق) با شماره‌ی منتظر → از لیست پیگیری حذف
+               * تعداد ردیف‌های جدید را برمی‌گرداند.
+               */
+              fun check(ctx: Context): Int {
+                  return synchronized(lock) {
+                      if (ctx.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return@synchronized 0
+                      val p = Store.prefs(ctx)
+                      val last = Store.lastSeen(ctx)
+                      if (last < 0) {
+                          // اولین بار: تماس‌های قدیمی را نادیده بگیر
+                          p.edit().putLong("last_seen", System.currentTimeMillis()).apply()
+                          return@synchronized 0
+                      }
+                      var newest = last
+                      var seen = 0
+                      var alert = false
+                      var cleared = false
+
+                      val cursor = try {
+                          ctx.contentResolver.query(
+                              CallLog.Calls.CONTENT_URI,
+                              arrayOf(
+                                  CallLog.Calls.NUMBER, CallLog.Calls.DATE, CallLog.Calls.TYPE,
+                                  CallLog.Calls.DURATION, CallLog.Calls.CACHED_NAME
+                              ),
+                              CallLog.Calls.DATE + " > ?", arrayOf(last.toString()),
+                              CallLog.Calls.DATE + " ASC"
+                          )
+                      } catch (e: Exception) { null }
+
+                      if (cursor != null) {
+                          cursor.use { cur ->
+                              val iNum = cur.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+                              val iDate = cur.getColumnIndexOrThrow(CallLog.Calls.DATE)
+                              val iType = cur.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+                              val iDur = cur.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+                              val iName = cur.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
+                              while (cur.moveToNext()) {
+                                  seen++
+                                  val number = cur.getString(iNum) ?: ""
+                                  val date = cur.getLong(iDate)
+                                  val type = cur.getInt(iType)
+                                  val dur = cur.getLong(iDur)
+                                  if (date > newest) newest = date
+                                  if (number.isEmpty()) continue
+                                  if (type == CallLog.Calls.MISSED_TYPE) {
+                                      val w = Store.findWatched(ctx, number)
+                                      if (w != null) {
+                                          val cached = cur.getString(iName) ?: ""
+                                          val name = if (w.name.isNotEmpty()) w.name else if (cached.isNotEmpty()) cached else number
+                                          Store.addPending(ctx, name, number, date)
+                                          alert = true
+                                      }
+                                  } else if ((type == CallLog.Calls.INCOMING_TYPE || type == CallLog.Calls.OUTGOING_TYPE) && dur > 0) {
+                                      if (Store.removePending(ctx, number)) cleared = true
+                                  }
+                              }
+                          }
+                      }
+                      if (newest > last) p.edit().putLong("last_seen", newest).apply()
+
+                      if (alert) {
+                          AlertNotifier.show(ctx, true)
+                      } else if (cleared && Store.pending(ctx).isEmpty()) {
+                          AlertNotifier.clear(ctx)
+                      }
+                      seen
+                  }
+              }
+          }
+          KBEOF
+          cat > app/src/main/java/com/mohsenm/misscall/AlertNotifier.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.drawable.Icon
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.provider.Settings
+
+          object AlertNotifier {
+              const val ID_LOUD = 4242
+              const val ID_QUIET = 4243
+              const val ACTION_SILENCE = "com.mohsenm.misscall.SILENCE"
+              private const val QUIET_CHANNEL = "quiet"
+
+              private fun nm(c: Context): NotificationManager =
+                  c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+              /** کانال هشدار؛ چون صدای کانال بعد از ساخت قابل تغییر نیست، برای هر صدا/لرزش یک کانال جدا می‌سازیم */
+              private fun loudChannel(c: Context): String {
+                  val uri = Store.soundUri(c)
+                  val vib = Store.vibrate(c)
+                  val id = "alert_" + Integer.toHexString((uri?.toString() + "|" + vib).hashCode())
+                  val m = nm(c)
+                  if (m.getNotificationChannel(id) == null) {
+                      val ch = NotificationChannel(id, "هشدار تماس از دست رفته", NotificationManager.IMPORTANCE_HIGH)
+                      ch.description = "زنگ هشدار برای تماس از دست رفته از شماره‌های مهم"
+                      val attrs = AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build()
+                      ch.setSound(uri, attrs)
+                      ch.enableVibration(vib)
+                      if (vib) ch.vibrationPattern = longArrayOf(0, 900, 600, 900, 600, 900)
+                      ch.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                      ch.setBypassDnd(true)
+                      m.createNotificationChannel(ch)
+                  }
+                  for (old in m.notificationChannels) {
+                      if (old.id.startsWith("alert_") && old.id != id) m.deleteNotificationChannel(old.id)
+                  }
+                  return id
+              }
+
+              private fun openPI(c: Context, callFirst: Boolean): PendingIntent {
+                  val i = Intent(c, CallbackActivity::class.java)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                  if (callFirst) i.putExtra("call_first", true)
+                  return PendingIntent.getActivity(
+                      c, if (callFirst) 11 else 10, i,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+              }
+
+              private fun silencePI(c: Context): PendingIntent {
+                  val i = Intent(c, ActionReceiver::class.java).setAction(ACTION_SILENCE)
+                  return PendingIntent.getBroadcast(c, 12, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+              }
+
+              private fun titleOf(list: List<Pending>): String {
+                  val newest = list.maxByOrNull { it.ts }!!
+                  val who = if (newest.name.isNotEmpty()) newest.name else newest.number
+                  return if (list.size == 1) "📞 تماس از دست رفته: $who" else "📞 " + Store.fa(list.size) + " تماس از دست رفته"
+              }
+
+              private fun textOf(list: List<Pending>): String =
+                  if (list.size == 1) "همین الان زنگ بزن  •  " + list[0].number
+                  else list.joinToString("، ") { if (it.name.isNotEmpty()) it.name else it.number }
+
+              /** هشدار بلند: صدا + لرزش + صفحه‌ی تمام‌صفحه تا وقتی کاربر اقدام کند */
+              fun show(c: Context, launch: Boolean) {
+                  val list = Store.pending(c)
+                  if (list.isEmpty()) { clear(c); return }
+
+                  if (Store.maxVolume(c)) {
+                      try {
+                          val am = c.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                          am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+                      } catch (e: Exception) { }
+                  }
+
+                  val m = nm(c)
+                  m.cancel(ID_QUIET)
+                  m.cancel(ID_LOUD)
+
+                  val newest = list.maxByOrNull { it.ts }!!
+                  val callAction = Notification.Action.Builder(
+                      Icon.createWithResource(c, android.R.drawable.sym_action_call), "تماس بگیر", openPI(c, true)
+                  ).build()
+                  val silenceAction = Notification.Action.Builder(
+                      Icon.createWithResource(c, android.R.drawable.ic_lock_silent_mode), "بی‌صدا", silencePI(c)
+                  ).build()
+
+                  val n = Notification.Builder(c, loudChannel(c))
+                      .setSmallIcon(android.R.drawable.sym_call_missed)
+                      .setContentTitle(titleOf(list))
+                      .setContentText(textOf(list))
+                      .setCategory(Notification.CATEGORY_CALL)
+                      .setVisibility(Notification.VISIBILITY_PUBLIC)
+                      .setOngoing(true)
+                      .setAutoCancel(false)
+                      .setWhen(newest.ts)
+                      .setShowWhen(true)
+                      .setContentIntent(openPI(c, false))
+                      .setFullScreenIntent(openPI(c, false), true)
+                      .addAction(callAction)
+                      .addAction(silenceAction)
+                      .build()
+                  n.flags = n.flags or Notification.FLAG_INSISTENT   // صدا تا لغو اعلان تکرار می‌شود
+                  m.notify(ID_LOUD, n)
+
+                  if (launch) {
+                      try {
+                          if (Settings.canDrawOverlays(c)) {
+                              c.startActivity(
+                                  Intent(c, CallbackActivity::class.java)
+                                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                              )
+                          }
+                      } catch (e: Exception) { }
+                  }
+                  scheduleReminder(c, false)
+              }
+
+              /** صدا قطع می‌شود ولی تماس همچنان «منتظر پیگیری» می‌ماند و بعداً دوباره یادآوری می‌شود */
+              fun silence(c: Context) {
+                  val list = Store.pending(c)
+                  val m = nm(c)
+                  m.cancel(ID_LOUD)
+                  if (list.isEmpty()) { clear(c); return }
+
+                  m.createNotificationChannel(
+                      NotificationChannel(QUIET_CHANNEL, "یادآور بی‌صدا", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val callAction = Notification.Action.Builder(
+                      Icon.createWithResource(c, android.R.drawable.sym_action_call), "تماس بگیر", openPI(c, true)
+                  ).build()
+                  val n = Notification.Builder(c, QUIET_CHANNEL)
+                      .setSmallIcon(android.R.drawable.sym_call_missed)
+                      .setContentTitle("هنوز زنگ نزده‌اید: " + titleOf(list).removePrefix("📞 "))
+                      .setContentText(textOf(list))
+                      .setOngoing(true)
+                      .setAutoCancel(false)
+                      .setContentIntent(openPI(c, false))
+                      .addAction(callAction)
+                      .build()
+                  m.notify(ID_QUIET, n)
+                  scheduleReminder(c, true)
+              }
+
+              fun clear(c: Context) {
+                  val m = nm(c)
+                  m.cancel(ID_LOUD)
+                  m.cancel(ID_QUIET)
+                  cancelReminder(c)
+              }
+
+              // ---------- یادآوری مجدد ----------
+              private fun reminderPI(c: Context): PendingIntent =
+                  PendingIntent.getBroadcast(
+                      c, 7, Intent(c, ReminderReceiver::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+
+              private fun scheduleReminder(c: Context, snooze: Boolean) {
+                  var min = Store.reminderMin(c)
+                  if (min <= 0) {
+                      if (!snooze) return
+                      min = 5
+                  }
+                  try {
+                      val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      val showPI = PendingIntent.getActivity(
+                          c, 8, Intent(c, MainActivity::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      )
+                      // setAlarmClock بدون نیاز به مجوز اضافه، دقیق و مقاوم در برابر Doze است
+                      am.setAlarmClock(AlarmManager.AlarmClockInfo(System.currentTimeMillis() + min * 60_000L, showPI), reminderPI(c))
+                  } catch (e: Exception) { }
+              }
+
+              private fun cancelReminder(c: Context) {
+                  try {
+                      val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      am.cancel(reminderPI(c))
+                  } catch (e: Exception) { }
+              }
+          }
+          KBEOF
+          cat > app/src/main/java/com/mohsenm/misscall/Receivers.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.telephony.TelephonyManager
+
+          /** تغییر وضعیت تماس: وقتی زنگ تمام شد و کسی جواب نداد، دفتر تماس را بررسی می‌کند */
+          class PhoneStateReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+                  val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+                  val app = context.applicationContext
+                  val p = Store.prefs(app)
+                  when (state) {
+                      TelephonyManager.EXTRA_STATE_RINGING -> p.edit().putBoolean("answered", false).apply()
+                      TelephonyManager.EXTRA_STATE_OFFHOOK -> p.edit().putBoolean("answered", true).apply()
+                      TelephonyManager.EXTRA_STATE_IDLE -> {
+                          val answered = p.getBoolean("answered", false)
+                          p.edit().putBoolean("answered", false).apply()
+                          val pending = goAsync()
+                          Thread {
+                              try {
+                                  // سیستم چند لحظه بعد از قطع تماس، آن را در دفتر تماس می‌نویسد
+                                  val waits = if (answered) longArrayOf(2000) else longArrayOf(1500, 2500, 3000)
+                                  for (w in waits) {
+                                      Thread.sleep(w)
+                                      if (MissedChecker.check(app) > 0) break
+                                  }
+                              } catch (e: Exception) {
+                              } finally {
+                                  pending.finish()
+                              }
+                          }.start()
+                      }
+                      else -> {}
+                  }
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val app = context.applicationContext
+                  try {
+                      if (Store.pending(app).isNotEmpty()) AlertNotifier.show(app, false)
+                  } catch (e: Exception) { }
+              }
+          }
+
+          class ReminderReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val app = context.applicationContext
+                  if (Store.pending(app).isNotEmpty()) AlertNotifier.show(app, true)
+              }
+          }
+
+          class ActionReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == AlertNotifier.ACTION_SILENCE) AlertNotifier.silence(context.applicationContext)
+              }
+          }
+          KBEOF
+          cat > app/src/main/java/com/mohsenm/misscall/CallbackActivity.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.KeyguardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** صفحه‌ای شبیه تماس ورودی که روی قفل صفحه هم نمایش داده می‌شود */
+          class CallbackActivity : Activity() {
+              private lateinit var content: LinearLayout
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setShowWhenLocked(true)
+                  setTurnScreenOn(true)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(Color.parseColor("#0F1720"))
+                  content = LinearLayout(this)
+                  content.orientation = LinearLayout.VERTICAL
+                  content.gravity = Gravity.CENTER_HORIZONTAL
+                  content.setPadding(dp(20), dp(48), dp(20), dp(32))
+                  sv.addView(content)
+                  setContentView(sv)
+
+                  render()
+                  handleIntent(intent)
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  render()
+                  handleIntent(intent)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  render()
+              }
+
+              private fun handleIntent(i: Intent?) {
+                  if (i != null && i.getBooleanExtra("call_first", false)) {
+                      i.removeExtra("call_first")
+                      val first = Store.pending(this).maxByOrNull { it.ts }
+                      if (first != null) callNow(first)
+                  }
+              }
+
+              private fun render() {
+                  val list = Store.pending(this).sortedByDescending { it.ts }
+                  if (list.isEmpty()) {
+                      AlertNotifier.clear(this)
+                      finish()
+                      return
+                  }
+                  content.removeAllViews()
+
+                  content.addView(tv("📞", 64f, Color.WHITE, false))
+                  content.addView(tv("تماس از دست رفته!", 30f, Color.parseColor("#FF7043"), true))
+                  content.addView(tv("همین الان زنگ بزن", 18f, Color.parseColor("#9FB3C8"), false))
+
+                  for (item in list) content.addView(card(item), lp(-1, -2, 0f, 20))
+
+                  content.addView(
+                      button("🔕 بی‌صدا کن و بعداً یادآوری کن", Color.parseColor("#F57C00")) {
+                          AlertNotifier.silence(this)
+                          finish()
+                      }, lp(-1, -2, 0f, 24)
+                  )
+              }
+
+              private fun card(item: Pending): View {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.background = bg(Color.parseColor("#1C2733"), 20)
+                  c.setPadding(dp(18), dp(18), dp(18), dp(18))
+
+                  val name = if (item.name.isNotEmpty()) item.name else item.number
+                  c.addView(tv(name, 28f, Color.WHITE, true))
+
+                  val num = tv(item.number, 18f, Color.parseColor("#9FB3C8"), false)
+                  num.textDirection = View.TEXT_DIRECTION_LTR
+                  c.addView(num)
+
+                  val time = Store.fa(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.ts)))
+                  val times = if (item.count > 1) "  •  " + Store.fa(item.count) + " بار" else ""
+                  c.addView(tv("ساعت $time$times", 14f, Color.parseColor("#7C8FA3"), false))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.addView(button("📞 تماس بگیر", Color.parseColor("#2E9E5B")) { callNow(item) }, lp(0, -2, 2f, 0))
+                  val gap = View(this)
+                  row.addView(gap, LinearLayout.LayoutParams(dp(10), 1))
+                  row.addView(button("✓ انجام شد", Color.parseColor("#455A64")) { markDone(item) }, lp(0, -2, 1f, 0))
+                  c.addView(row, lp(-1, -2, 0f, 16))
+                  return c
+              }
+
+              private fun markDone(item: Pending) {
+                  Store.removePending(this, item.number)
+                  if (Store.pending(this).isEmpty()) {
+                      AlertNotifier.clear(this)
+                      finish()
+                  } else {
+                      AlertNotifier.silence(this)
+                      render()
+                  }
+              }
+
+              private fun callNow(item: Pending) {
+                  val go = {
+                      // صدا قطع می‌شود؛ تا وقتی تماس واقعاً برقرار نشود، مورد در لیست پیگیری می‌ماند
+                      AlertNotifier.silence(this)
+                      try {
+                          val granted = checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                          val i = Intent(
+                              if (granted) Intent.ACTION_CALL else Intent.ACTION_DIAL,
+                              Uri.fromParts("tel", item.number, null)
+                          )
+                          startActivity(i)
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "برقراری تماس ممکن نشد", Toast.LENGTH_LONG).show()
+                      }
+                      finish()
+                  }
+                  val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                  if (km.isKeyguardLocked) {
+                      km.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+                          override fun onDismissSucceeded() { go() }
+                      })
+                  } else {
+                      go()
+                  }
+              }
+
+              // ---------- ابزارهای ساخت UI ----------
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+              private fun bg(color: Int, radius: Int): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.setColor(color)
+                  g.cornerRadius = dp(radius).toFloat()
+                  return g
+              }
+
+              private fun lp(w: Int, h: Int, weight: Float, top: Int): LinearLayout.LayoutParams {
+                  val p = LinearLayout.LayoutParams(w, h, weight)
+                  p.topMargin = dp(top)
+                  return p
+              }
+
+              private fun tv(text: String, size: Float, color: Int, bold: Boolean): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = size
+                  t.setTextColor(color)
+                  t.gravity = Gravity.CENTER_HORIZONTAL
+                  if (bold) t.setTypeface(null, Typeface.BOLD)
+                  t.setPadding(0, dp(4), 0, dp(4))
+                  return t
+              }
+
+              private fun button(text: String, color: Int, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.textSize = 18f
+                  b.isAllCaps = false
+                  b.setTextColor(Color.WHITE)
+                  b.background = bg(color, 16)
+                  b.setPadding(dp(12), dp(16), dp(12), dp(16))
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+          }
+          KBEOF
+          cat > app/src/main/java/com/mohsenm/misscall/MainActivity.kt << 'KBEOF'
+          package com.mohsenm.misscall
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.NotificationManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.ContactsContract
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var box: LinearLayout
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(Color.parseColor("#F2F4F7"))
+                  box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  box.setPadding(dp(16), dp(28), dp(16), dp(36))
+                  sv.addView(box)
+                  setContentView(sv)
+                  // از اولین باز شدن برنامه به بعد، تماس‌های جدید بررسی می‌شوند
+                  if (Store.lastSeen(this) < 0) {
+                      Store.prefs(this).edit().putLong("last_seen", System.currentTimeMillis()).apply()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  try { MissedChecker.check(this) } catch (e: Exception) { }
+                  render()
+              }
+
+              private fun render() {
+                  box.removeAllViews()
+                  box.addView(tv("📞 یادآور تماس از دست رفته", 24f, "#111111", true))
+                  box.addView(tv(
+                      "شماره‌های مهم را اضافه کنید. اگر از این شماره‌ها تماسی از دست برود، گوشی مثل زنگ تماس صدا می‌دهد و صفحهٔ «زنگ بزن» نمایش داده می‌شود؛ تا وقتی تماس برقرار نکنید یادآوری ادامه دارد.",
+                      14f, "#555555", false
+                  ))
+
+                  val pend = Store.pending(this)
+                  if (pend.isNotEmpty()) {
+                      box.addView(
+                          button("📋 " + Store.fa(pend.size) + " تماس منتظر پیگیری — باز کن", "#D84315") {
+                              startActivity(Intent(this, CallbackActivity::class.java))
+                          }, lp(-1, -2, 14)
+                      )
+                  }
+
+                  // ----- مجوزها -----
+                  box.addView(section("مجوزها (همه باید فعال باشند)"))
+                  val perms = card()
+                  val callOk = has(Manifest.permission.READ_CALL_LOG) && has(Manifest.permission.READ_PHONE_STATE)
+                  permRow(perms, "دسترسی به تماس‌ها و تلفن", callOk) {
+                      requestPermissions(
+                          arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG, Manifest.permission.CALL_PHONE), 1
+                      )
+                  }
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  permRow(perms, "اعلان‌ها", nm.areNotificationsEnabled()) {
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+                      } else {
+                          openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                      }
+                  }
+                  val fsOk = if (Build.VERSION.SDK_INT >= 34) nm.canUseFullScreenIntent() else true
+                  permRow(perms, "نمایش تمام‌صفحه روی قفل", fsOk) {
+                      openSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+                  }
+                  permRow(perms, "نمایش روی سایر برنامه‌ها", Settings.canDrawOverlays(this)) {
+                      openSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  permRow(perms, "بدون محدودیت باتری", pm.isIgnoringBatteryOptimizations(packageName)) {
+                      openSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                  }
+                  perms.addView(
+                      small("⚙️ تنظیمات برنامه (اگر دکمه‌ها کار نکردند)", "#455A64") {
+                          openSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                      }, lp(-2, -2, 8)
+                  )
+                  box.addView(perms, lp(-1, -2, 6))
+
+                  // ----- شماره‌ها -----
+                  box.addView(section("شماره‌های مهم"))
+                  val nums = card()
+                  val list = Store.watched(this)
+                  if (list.isEmpty()) {
+                      nums.addView(tv("هنوز شماره‌ای اضافه نشده.", 14f, "#777777", false))
+                  }
+                  for (w in list) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.setPadding(0, dp(6), 0, dp(6))
+                      val col = LinearLayout(this)
+                      col.orientation = LinearLayout.VERTICAL
+                      col.addView(tv(if (w.name.isNotEmpty()) w.name else "(بدون نام)", 16f, "#111111", true))
+                      val n = tv(w.number, 14f, "#666666", false)
+                      n.textDirection = View.TEXT_DIRECTION_LTR
+                      n.gravity = Gravity.START
+                      col.addView(n)
+                      row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      row.addView(small("حذف", "#C62828") {
+                          Store.removeWatched(this, w.number)
+                          render()
+                      })
+                      nums.addView(row)
+                  }
+                  val btns = LinearLayout(this)
+                  btns.orientation = LinearLayout.HORIZONTAL
+                  btns.addView(button("➕ افزودن شماره", "#1565C0") { addDialog() }, lp(0, -2, 0, 1f))
+                  btns.addView(View(this), LinearLayout.LayoutParams(dp(10), 1))
+                  btns.addView(button("👤 از مخاطبین", "#00695C") {
+                      try {
+                          startActivityForResult(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI), 10)
+                      } catch (e: Exception) { toast("انتخاب مخاطب ممکن نشد") }
+                  }, lp(0, -2, 0, 1f))
+                  nums.addView(btns, lp(-1, -2, 10))
+                  box.addView(nums, lp(-1, -2, 6))
+
+                  // ----- تنظیمات -----
+                  box.addView(section("تنظیمات هشدار"))
+                  val st = card()
+                  val soundTitle = try {
+                      val u = Store.soundUri(this)
+                      if (u == null) "بی‌صدا" else (RingtoneManager.getRingtone(this, u)?.getTitle(this) ?: "پیش‌فرض")
+                  } catch (e: Exception) { "پیش‌فرض" }
+                  st.addView(button("🔔 صدای هشدار: $soundTitle", "#37474F") {
+                      val i = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
+                      i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_RINGTONE or RingtoneManager.TYPE_ALARM)
+                      i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                      i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+                      i.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Store.soundUri(this))
+                      startActivityForResult(i, 11)
+                  })
+
+                  val vib = Switch(this)
+                  vib.text = "لرزش"
+                  vib.textSize = 16f
+                  vib.isChecked = Store.vibrate(this)
+                  vib.setOnCheckedChangeListener { _, v -> Store.setVibrate(this, v) }
+                  st.addView(vib, lp(-1, -2, 10))
+
+                  val mv = Switch(this)
+                  mv.text = "بلندترین صدا (صدای آلارم گوشی روی حداکثر)"
+                  mv.textSize = 16f
+                  mv.isChecked = Store.maxVolume(this)
+                  mv.setOnCheckedChangeListener { _, v -> Store.setMaxVolume(this, v) }
+                  st.addView(mv, lp(-1, -2, 10))
+
+                  val mins = Store.reminderMin(this)
+                  val remindLabel = if (mins <= 0) "خاموش" else "هر " + Store.fa(mins) + " دقیقه"
+                  st.addView(button("⏰ تکرار یادآوری: $remindLabel", "#37474F") {
+                      val opts = intArrayOf(0, 2, 5, 10, 15)
+                      val labels = arrayOf("خاموش", "هر ۲ دقیقه", "هر ۵ دقیقه", "هر ۱۰ دقیقه", "هر ۱۵ دقیقه")
+                      AlertDialog.Builder(this)
+                          .setTitle("تکرار یادآوری تا زمان تماس")
+                          .setSingleChoiceItems(labels, opts.indexOf(Store.reminderMin(this)).coerceAtLeast(0)) { d, which ->
+                              Store.setReminder(this, opts[which])
+                              d.dismiss()
+                              render()
+                          }
+                          .show()
+                  }, lp(-1, -2, 10))
+                  box.addView(st, lp(-1, -2, 6))
+
+                  // ----- تست -----
+                  box.addView(
+                      button("🔔 تست هشدار", "#D84315") {
+                          Store.addPending(this, "تست هشدار", "123", System.currentTimeMillis())
+                          AlertNotifier.show(this, true)
+                      }, lp(-1, -2, 18)
+                  )
+                  box.addView(tv(
+                      "نکته: در گوشی‌های سامسونگ و شیائومی حتماً «بدون محدودیت باتری» را بزنید و اگر گزینهٔ «شروع خودکار / Autostart» دارید برای این برنامه روشن کنید؛ وگرنه سیستم برنامه را می‌بندد و هشدار نمی‌آید. اولین تماس مهم را حتماً با یک شمارهٔ آزمایشی امتحان کنید.",
+                      13f, "#777777", false
+                  ))
+              }
+
+              // ---------- نتیجهٔ انتخاب مخاطب / صدا ----------
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode != RESULT_OK || data == null) return
+                  if (requestCode == 10) {
+                      val uri = data.data ?: return
+                      try {
+                          contentResolver.query(
+                              uri,
+                              arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME),
+                              null, null, null
+                          )?.use { c ->
+                              if (c.moveToFirst()) {
+                                  val num = c.getString(0) ?: ""
+                                  val name = c.getString(1) ?: ""
+                                  if (Store.key(num).isNotEmpty()) Store.addWatched(this, name, num)
+                              }
+                          }
+                      } catch (e: Exception) { toast("خواندن مخاطب ممکن نشد") }
+                      render()
+                  } else if (requestCode == 11) {
+                      @Suppress("DEPRECATION")
+                      val uri = data.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                      Store.setSound(this, uri)
+                      render()
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  render()
+              }
+
+              // ---------- افزودن شماره ----------
+              private fun addDialog() {
+                  val lay = LinearLayout(this)
+                  lay.orientation = LinearLayout.VERTICAL
+                  lay.setPadding(dp(20), dp(8), dp(20), 0)
+                  val n = EditText(this)
+                  n.hint = "نام (مثلاً مدیر)"
+                  val p = EditText(this)
+                  p.hint = "شماره (مثلاً 09121234567)"
+                  p.inputType = InputType.TYPE_CLASS_PHONE
+                  p.textDirection = View.TEXT_DIRECTION_LTR
+                  lay.addView(n)
+                  lay.addView(p)
+                  AlertDialog.Builder(this)
+                      .setTitle("افزودن شماره")
+                      .setView(lay)
+                      .setPositiveButton("ذخیره") { _, _ ->
+                          val num = p.text.toString().trim()
+                          if (Store.key(num).isEmpty()) {
+                              toast("شماره معتبر نیست")
+                          } else {
+                              Store.addWatched(this, n.text.toString().trim(), num)
+                              render()
+                          }
+                      }
+                      .setNegativeButton("انصراف", null)
+                      .show()
+              }
+
+              // ---------- ابزارها ----------
+              private fun has(perm: String): Boolean = checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+
+              private fun openSettings(i: Intent) {
+                  try { startActivity(i) } catch (e: Exception) { toast("این صفحه در گوشی شما پیدا نشد") }
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+
+              private fun bg(color: String, radius: Int): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.setColor(Color.parseColor(color))
+                  g.cornerRadius = dp(radius).toFloat()
+                  return g
+              }
+
+              private fun lp(w: Int, h: Int, top: Int): LinearLayout.LayoutParams {
+                  val p = LinearLayout.LayoutParams(w, h)
+                  p.topMargin = dp(top)
+                  return p
+              }
+
+              private fun lp(w: Int, h: Int, top: Int, weight: Float): LinearLayout.LayoutParams {
+                  val p = LinearLayout.LayoutParams(w, h, weight)
+                  p.topMargin = dp(top)
+                  return p
+              }
+
+              private fun tv(text: String, size: Float, color: String, bold: Boolean): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = size
+                  t.setTextColor(Color.parseColor(color))
+                  if (bold) t.setTypeface(null, Typeface.BOLD)
+                  t.setPadding(0, dp(4), 0, dp(4))
+                  return t
+              }
+
+              private fun section(title: String): TextView {
+                  val t = tv(title, 16f, "#1565C0", true)
+                  t.setPadding(0, dp(22), 0, dp(2))
+                  return t
+              }
+
+              private fun card(): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.background = bg("#FFFFFF", 14)
+                  c.setPadding(dp(14), dp(12), dp(14), dp(14))
+                  return c
+              }
+
+              private fun button(text: String, color: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.textSize = 15f
+                  b.isAllCaps = false
+                  b.setTextColor(Color.WHITE)
+                  b.background = bg(color, 12)
+                  b.setPadding(dp(12), dp(12), dp(12), dp(12))
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun small(text: String, color: String, onClick: () -> Unit): Button {
+                  val b = button(text, color, onClick)
+                  b.textSize = 13f
+                  b.setPadding(dp(12), dp(6), dp(12), dp(6))
+                  b.minHeight = 0
+                  b.minimumHeight = 0
+                  return b
+              }
+
+              private fun permRow(parent: LinearLayout, title: String, ok: Boolean, action: () -> Unit) {
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.gravity = Gravity.CENTER_VERTICAL
+                  row.setPadding(0, dp(5), 0, dp(5))
+                  row.addView(
+                      tv((if (ok) "✅ " else "⚠️ ") + title, 15f, "#222222", false),
+                      LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  )
+                  if (!ok) row.addView(small("فعال کن", "#1565C0") { action() })
+                  parent.addView(row)
+              }
+          }
+          KBEOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miss-call-alert-apk
+          path: app/build/outputs/apk/debug/*.apk
