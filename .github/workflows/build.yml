@@ -94,6 +94,8 @@ jobs:
 
               <application
                   android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:allowBackup="false"
                   android:supportsRtl="true">
 
@@ -144,6 +146,27 @@ jobs:
                   <receiver android:name=".ActionReceiver" android:exported="false" />
               </application>
           </manifest>
+          KBEOF
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml << 'KBEOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M34,26 C30,22 24,24 21,29 L17,36 C14,42 19,54 30,66 C42,78 54,84 61,80 L69,75 C74,72 74,66 70,62 L61,54 C58,51 54,52 51,55 L47,59 C41,56 35,50 32,44 L36,40 C39,37 39,33 36,30 Z" />
+              <path android:fillColor="#FF3B30" android:pathData="M57,26 L68,15 L68,22 C83,22 91,32 91,44 C91,48 90,52 87,55 L81,50 C83,48 84,46 84,43 C84,35 78,30 68,30 L68,37 Z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M75,67 A13,13 0,1 1,101 67 A13,13 0,1 1,75 67 M79,67 A9,9 0,1 0,97 67 A9,9 0,1 0,79 67" />
+              <path android:fillColor="#FFFFFF" android:pathData="M86,58 L89,58 L89,67 L95,71 L93,74 L86,69 Z" />
+          </vector>
+          KBEOF
+          cat > app/src/main/res/drawable/ic_launcher_background.xml << 'KBEOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#101426" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#162B55" android:pathData="M0,0h108v108h-108z" />
+          </vector>
+          KBEOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml << 'KBEOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
           KBEOF
           mkdir -p app/src/main/res/values
           cat > app/src/main/res/values/strings.xml << 'KBEOF'
@@ -993,10 +1016,10 @@ jobs:
                   super.onCreate(savedInstanceState)
                   window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
                   val sv = ScrollView(this)
-                  sv.setBackgroundColor(Color.parseColor("#F5F5F7"))
+                  sv.setBackgroundColor(Color.parseColor("#F2F4F8"))
                   box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
-                  box.setPadding(dp(18), dp(22), dp(18), dp(36))
+                  box.setPadding(dp(16), dp(18), dp(16), dp(34))
                   sv.addView(box)
                   setContentView(sv)
                   // از اولین باز شدن برنامه به بعد، تماس‌های جدید بررسی می‌شوند
@@ -1014,9 +1037,9 @@ jobs:
               private fun render() {
                   box.removeAllViews()
                   val hero = card()
-                  hero.background = bg("#17191F", 26)
-                  hero.setPadding(dp(20), dp(20), dp(20), dp(20))
-                  hero.addView(tv("یادآور تماس", 27f, "#FFFFFF", true))
+                  hero.background = bg("#111827", 30)
+                  hero.setPadding(dp(22), dp(24), dp(22), dp(24))
+                  hero.addView(tv("☎  یادآور تماس", 27f, "#FFFFFF", true))
                   hero.addView(tv("تماس‌های مهم، هیچ‌وقت از قلم نمی‌افتند", 14f, "#D6D8DE", false))
                   box.addView(hero, lp(-1, -2, 0))
                   box.addView(tv(
@@ -1277,8 +1300,8 @@ jobs:
               private fun card(): LinearLayout {
                   val c = LinearLayout(this)
                   c.orientation = LinearLayout.VERTICAL
-                  c.background = bg("#FFFFFF", 22)
-                  c.setPadding(dp(17), dp(16), dp(17), dp(17))
+                  c.background = bg("#FFFFFF", 26)
+                  c.setPadding(dp(18), dp(18), dp(18), dp(20))
                   return c
               }
 
@@ -1288,7 +1311,7 @@ jobs:
                   b.textSize = 15f
                   b.isAllCaps = false
                   b.setTextColor(Color.WHITE)
-                  b.background = bg(if (color == "#1565C0") "#246BFE" else if (color == "#00695C") "#1F9D86" else if (color == "#D84315") "#FF6B45" else "#30343D", 16)
+                  b.background = bg(if (color == "#1565C0") "#2563EB" else if (color == "#00695C") "#0F9F8F" else if (color == "#D84315") "#FF6848" else "#292D38", 20)
                   b.setPadding(dp(14), dp(10), dp(14), dp(10))
                   b.setOnClickListener { onClick() }
                   return b
