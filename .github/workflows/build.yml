@@ -322,6 +322,9 @@ jobs:
               fun maxVolume(c: Context): Boolean = prefs(c).getBoolean("maxvol", true)
               fun setMaxVolume(c: Context, v: Boolean) { prefs(c).edit().putBoolean("maxvol", v).apply() }
 
+              fun alertVolume(c: Context): Int = prefs(c).getInt("alert_volume", 70).coerceIn(0, 100)
+              fun setAlertVolume(c: Context, v: Int) { prefs(c).edit().putInt("alert_volume", v.coerceIn(0, 100)).apply() }
+
               fun reminderMin(c: Context): Int = prefs(c).getInt("remind", 5)
               fun setReminder(c: Context, m: Int) { prefs(c).edit().putInt("remind", m).apply() }
 
@@ -703,12 +706,12 @@ jobs:
               @Synchronized
               fun start(c: Context) {
                   val app = c.applicationContext
-                  if (Store.maxVolume(app)) {
-                      try {
-                          val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                          am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
-                      } catch (e: Exception) { }
-                  }
+                  try {
+                      val am = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                      val target = if (Store.maxVolume(app)) max else (max * Store.alertVolume(app) / 100).coerceAtLeast(if (Store.alertVolume(app) > 0) 1 else 0)
+                      am.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
+                  } catch (e: Exception) { }
                   if (playing) return
                   playing = true
 
@@ -1005,6 +1008,7 @@ jobs:
           import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.ScrollView
+          import android.widget.SeekBar
           import android.widget.Switch
           import android.widget.TextView
           import android.widget.Toast
@@ -1015,11 +1019,15 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  window.statusBarColor = Color.parseColor("#F2F4F8")
+                  window.navigationBarColor = Color.parseColor("#FFFFFF")
+                  if (Build.VERSION.SDK_INT >= 23) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                  if (Build.VERSION.SDK_INT >= 26) window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
                   val sv = ScrollView(this)
-                  sv.setBackgroundColor(Color.parseColor("#F2F4F8"))
+                  sv.setBackgroundColor(Color.parseColor("#F4F6FC"))
                   box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
-                  box.setPadding(dp(16), dp(18), dp(16), dp(34))
+                  box.setPadding(dp(18), dp(22), dp(18), dp(38))
                   sv.addView(box)
                   setContentView(sv)
                   // از اولین باز شدن برنامه به بعد، تماس‌های جدید بررسی می‌شوند
@@ -1037,7 +1045,7 @@ jobs:
               private fun render() {
                   box.removeAllViews()
                   val hero = card()
-                  hero.background = bg("#111827", 30)
+                  hero.background = bg("#172B55", 30)
                   hero.setPadding(dp(22), dp(24), dp(22), dp(24))
                   hero.addView(tv("☎  یادآور تماس", 27f, "#FFFFFF", true))
                   hero.addView(tv("تماس‌های مهم، هیچ‌وقت از قلم نمی‌افتند", 14f, "#D6D8DE", false))
@@ -1056,40 +1064,38 @@ jobs:
                       )
                   }
 
-                  // ----- مجوزها -----
-                  box.addView(section("مجوزها (همه باید فعال باشند)"))
-                  val perms = card()
-                  val callOk = has(Manifest.permission.READ_CALL_LOG) && has(Manifest.permission.READ_PHONE_STATE)
-                  permRow(perms, "دسترسی به تماس‌ها و تلفن", callOk) {
-                      requestPermissions(
-                          arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG, Manifest.permission.CALL_PHONE), 1
-                      )
-                  }
+                  // ----- مجوزها: هر مورد پس از فعال‌شدن دیگر نمایش داده نمی‌شود -----
                   val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                  permRow(perms, "اعلان‌ها", nm.areNotificationsEnabled()) {
-                      if (Build.VERSION.SDK_INT >= 33) {
-                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
-                      } else {
-                          openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                      }
-                  }
+                  val callOk = has(Manifest.permission.READ_CALL_LOG) && has(Manifest.permission.READ_PHONE_STATE)
+                  val notifyOk = nm.areNotificationsEnabled()
                   val fsOk = if (Build.VERSION.SDK_INT >= 34) nm.canUseFullScreenIntent() else true
-                  permRow(perms, "نمایش تمام‌صفحه روی قفل", fsOk) {
-                      openSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
-                  }
-                  permRow(perms, "نمایش روی سایر برنامه‌ها", Settings.canDrawOverlays(this)) {
-                      openSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                  }
+                  val overlayOk = Settings.canDrawOverlays(this)
                   val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                  permRow(perms, "بدون محدودیت باتری", pm.isIgnoringBatteryOptimizations(packageName)) {
-                      openSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-                  }
-                  perms.addView(
-                      small("⚙️ تنظیمات برنامه (اگر دکمه‌ها کار نکردند)", "#455A64") {
+                  val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
+                  if (!(callOk && notifyOk && fsOk && overlayOk && batteryOk)) {
+                      box.addView(section("مجوزهای مورد نیاز"))
+                      val perms = card()
+                      if (!callOk) permRow(perms, "دسترسی به تماس‌ها و تلفن", false) {
+                          requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG, Manifest.permission.CALL_PHONE), 1)
+                      }
+                      if (!notifyOk) permRow(perms, "اعلان‌ها", false) {
+                          if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+                          else openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                      }
+                      if (!fsOk) permRow(perms, "نمایش تمام‌صفحه روی قفل", false) {
+                          openSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+                      }
+                      if (!overlayOk) permRow(perms, "نمایش روی سایر برنامه‌ها", false) {
+                          openSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      }
+                      if (!batteryOk) permRow(perms, "بدون محدودیت باتری", false) {
+                          openSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                      }
+                      perms.addView(small("⚙️ تنظیمات برنامه", "#455A64") {
                           openSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                      }, lp(-2, -2, 8)
-                  )
-                  box.addView(perms, lp(-1, -2, 6))
+                      }, lp(-2, -2, 8))
+                      box.addView(perms, lp(-1, -2, 6))
+                  }
 
                   // ----- شماره‌ها -----
                   box.addView(section("شماره‌های مهم"))
@@ -1153,11 +1159,32 @@ jobs:
                   st.addView(vib, lp(-1, -2, 10))
 
                   val mv = Switch(this)
-                  mv.text = "بلندترین صدا (صدای آلارم گوشی روی حداکثر)"
+                  mv.text = "استفاده از حداکثر صدای آلارم"
                   mv.textSize = 16f
                   mv.isChecked = Store.maxVolume(this)
                   mv.setOnCheckedChangeListener { _, v -> Store.setMaxVolume(this, v) }
                   st.addView(mv, lp(-1, -2, 10))
+
+                  val volumeTitle = tv("میزان صدای هشدار: ${Store.fa(Store.alertVolume(this))}٪", 16f, "#222222", true)
+                  st.addView(volumeTitle, lp(-1, -2, 4))
+                  val volumeBar = SeekBar(this)
+                  volumeBar.max = 100
+                  volumeBar.progress = Store.alertVolume(this)
+                  volumeBar.isEnabled = !Store.maxVolume(this)
+                  volumeBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                          volumeTitle.text = "میزان صدای هشدار: ${Store.fa(progress)}٪"
+                      }
+                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                      override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                          Store.setAlertVolume(this@MainActivity, seekBar?.progress ?: 70)
+                      }
+                  })
+                  st.addView(volumeBar, lp(-1, -2, 0))
+                  mv.setOnCheckedChangeListener { _, v ->
+                      Store.setMaxVolume(this, v)
+                      volumeBar.isEnabled = !v
+                  }
 
                   val mins = Store.reminderMin(this)
                   val remindLabel = if (mins <= 0) "خاموش" else "هر " + Store.fa(mins) + " دقیقه"
