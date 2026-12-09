@@ -993,10 +993,10 @@ jobs:
                   super.onCreate(savedInstanceState)
                   window.decorView.layoutDirection = View.LAYOUT_DIRECTION_RTL
                   val sv = ScrollView(this)
-                  sv.setBackgroundColor(Color.parseColor("#F2F4F7"))
+                  sv.setBackgroundColor(Color.parseColor("#F5F5F7"))
                   box = LinearLayout(this)
                   box.orientation = LinearLayout.VERTICAL
-                  box.setPadding(dp(16), dp(28), dp(16), dp(36))
+                  box.setPadding(dp(18), dp(22), dp(18), dp(36))
                   sv.addView(box)
                   setContentView(sv)
                   // از اولین باز شدن برنامه به بعد، تماس‌های جدید بررسی می‌شوند
@@ -1013,7 +1013,12 @@ jobs:
 
               private fun render() {
                   box.removeAllViews()
-                  box.addView(tv("📞 یادآور تماس از دست رفته", 24f, "#111111", true))
+                  val hero = card()
+                  hero.background = bg("#17191F", 26)
+                  hero.setPadding(dp(20), dp(20), dp(20), dp(20))
+                  hero.addView(tv("یادآور تماس", 27f, "#FFFFFF", true))
+                  hero.addView(tv("تماس‌های مهم، هیچ‌وقت از قلم نمی‌افتند", 14f, "#D6D8DE", false))
+                  box.addView(hero, lp(-1, -2, 0))
                   box.addView(tv(
                       "شماره‌های مهم را اضافه کنید. اگر از این شماره‌ها تماسی از دست برود، گوشی مثل زنگ تماس صدا می‌دهد و صفحهٔ «زنگ بزن» نمایش داده می‌شود؛ تا وقتی تماس برقرار نکنید یادآوری ادامه دارد.",
                       14f, "#555555", false
@@ -1264,7 +1269,7 @@ jobs:
               }
 
               private fun section(title: String): TextView {
-                  val t = tv(title, 16f, "#1565C0", true)
+                  val t = tv(title, 17f, "#24262D", true)
                   t.setPadding(0, dp(22), 0, dp(2))
                   return t
               }
@@ -1272,8 +1277,8 @@ jobs:
               private fun card(): LinearLayout {
                   val c = LinearLayout(this)
                   c.orientation = LinearLayout.VERTICAL
-                  c.background = bg("#FFFFFF", 14)
-                  c.setPadding(dp(14), dp(12), dp(14), dp(14))
+                  c.background = bg("#FFFFFF", 22)
+                  c.setPadding(dp(17), dp(16), dp(17), dp(17))
                   return c
               }
 
@@ -1283,8 +1288,8 @@ jobs:
                   b.textSize = 15f
                   b.isAllCaps = false
                   b.setTextColor(Color.WHITE)
-                  b.background = bg(color, 12)
-                  b.setPadding(dp(12), dp(12), dp(12), dp(12))
+                  b.background = bg(if (color == "#1565C0") "#246BFE" else if (color == "#00695C") "#1F9D86" else if (color == "#D84315") "#FF6B45" else "#30343D", 16)
+                  b.setPadding(dp(14), dp(10), dp(14), dp(10))
                   b.setOnClickListener { onClick() }
                   return b
               }
